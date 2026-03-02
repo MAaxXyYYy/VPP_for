@@ -1,0 +1,326 @@
+function [sol, x0_projected] = vpp_dispatch_roll(opt)
+% VPP Two-Stage Dispatch (Day-Ahead Plan + Real-Time Tracking)
+%
+% 架构说明 (Direction 1):
+%   Phase 1: 日前鲁棒规划 (Day-Ahead Robust Planning) -> 生成基准 P_ref
+%   Phase 2: 日内偏差结算 (Real-Time Deviation Settlement) -> 追踪 P_ref
+%
+% 可视化：严格保持原有 2x3 布局与配色风格。
+
+%% ============ 0) 加载参数与设定默认值 ============
+if nargin<1, opt = struct(); end
+
+% --- A) 市场参数 ---
+p_valley = 0.35; p_flat = 0.65; p_peak = 1.05; p_spike = 1.30;
+c_buy_def = [p_valley*ones(1,8), p_peak*ones(1,3), p_flat*ones(1,3), ...
+             p_peak*ones(1,3), p_spike*ones(1,5), p_flat*ones(1,2)];
+c_buy  = get_opt(opt,'c_buy', c_buy_def);
+c_sell = get_opt(opt,'c_sell', 0.30 * ones(size(c_buy))); 
+
+% [核心参数] 偏差惩罚系数 (Deviation Penalty)
+% 物理含义：实时功率与日前计划偏差 1kW 的惩罚价格
+% 建议在论文中对该参数做灵敏度分析
+lambda_dev = 2.0; 
+
+c_cpv  = get_opt(opt,'c_cpv',0.02);
+c_cwt  = get_opt(opt,'c_cwt',0.02);
+c_deg  = get_opt(opt,'c_deg',0.02); 
+c_peak = get_opt(opt,'c_peak',0.00);
+c_ev   = get_opt(opt,'c_ev',0.60);
+c_terminal = get_opt(opt, 'c_terminal', p_peak); 
+
+Hwin = get_opt(opt,'Hwin',12);
+solver_name = get_opt(opt,'solver','cplex');
+
+% --- 文件设置 ---
+csv_file   = get_opt(opt,'csv','WDRO_FOR.csv');
+param_file = get_opt(opt,'param_file', 'WDRO_FOR.mat');
+
+assert(exist(param_file,'file')==2, '未找到参数文件：%s', param_file);
+fprintf('[VPP Dispatch] 加载参数: %s\n', param_file);
+S = load(param_file);
+P = S.WDDBG.params;
+W = S.WDDBG.w_seq;
+
+% 物理参数
+dt = P.dt; eta_c = P.eta_c; eta_d = P.eta_d;
+rho = P.rho_hv; eta_hv = P.eta_hv;
+Ebat_box = P.Ebat_box; Eh_box = P.Eh_box;
+Pimp_max = P.Pgrid_box(2); Pexp_max = -P.Pgrid_box(1);
+Pch_max = P.Pch_max; Pdis_max = P.Pdis_max;
+Phv_max = P.Phv_max; Pev_sta = P.Pev_sta;
+Rgrid = P.Rgrid; alpha_pv = P.alpha_pv; alpha_wt = P.alpha_wt;
+
+W_forecast = W; W_actual = get_opt(opt, 'W_actual', W_forecast);
+N = size(W_forecast, 2);
+
+if numel(c_buy) ~= N, c_buy = repmat(c_buy(1), 1, N); end
+if numel(c_sell) ~= N, c_sell = repmat(c_sell(1), 1, N); end
+if numel(c_ev) ~= N, c_ev = repmat(c_ev(1), 1, N); end
+
+x0_default = [5000; 25000; 0]; 
+x0 = get_opt(opt,'x0', x0_default);
+hvac = get_hvac_opts(opt, Eh_box); 
+ev   = get_ev_opts(opt);
+
+%% ============ 1) 读取 Ft ============
+assert(exist(csv_file,'file')==2, '未找到 CSV：%s', csv_file);
+[~, FtA, FtB] = readFtCSV(csv_file);
+xtm1 = x0; x0_projected = xtm1; 
+P_hv_prev = 0; P_ev_prev = 0; 
+
+%% ============ 2) [Stage 1] 日前计划优化 (Day-Ahead Planning) ============
+% 利用预测信息生成一条“鲁棒基准曲线”
+fprintf('\n>>> [Stage 1] 执行日前鲁棒规划 (Generating Day-Ahead Plan)...\n');
+t_plan = tic;
+[P_ref, Cost_DA] = run_day_ahead_opt(N, dt, W_forecast, P, FtA, FtB, c_buy, c_sell, x0, hvac, ev, solver_name);
+fprintf('    日前计划生成完毕。耗时: %.2f s | 预期成本: %.2f\n', toc(t_plan), Cost_DA);
+
+%% ============ 3) [Stage 2] 实时滚动调度 (Real-Time Tracking) ============
+sol.Pgrid= zeros(N,1); sol.Pimp = zeros(N,1); sol.Pexp = zeros(N,1);
+sol.Pch  = zeros(N,1); sol.Pdis = zeros(N,1); sol.Phv  = zeros(N,1); sol.Pev  = zeros(N,1);
+sol.Pcpv = zeros(N,1); sol.Pcwt = zeros(N,1);
+sol.Ebat = zeros(N,1); sol.Ehv  = zeros(N,1);
+sol.cost = 0;
+sol.solver_time = zeros(N,1);
+
+fprintf('\n>>> [Stage 2] 执行实时偏差结算调度 (Real-Time Tracking)...\n');
+total_timer = tic;
+
+for tau = 1:N
+    t_end = min(N, tau+Hwin-1);
+    Hh = t_end - tau + 1;
+    
+    P_ch = sdpvar(Hh,1); P_dis = sdpvar(Hh,1);
+    P_hv = sdpvar(Hh,1); P_ev  = sdpvar(Hh,1);
+    P_cpv= sdpvar(Hh,1); P_cwt = sdpvar(Hh,1);
+    u    = binvar(Hh,1);
+    Ebat = sdpvar(Hh,1); Ehv   = sdpvar(Hh,1);
+    Pgrid= sdpvar(Hh,1); Pimp  = sdpvar(Hh,1); Pexp = sdpvar(Hh,1);
+    M    = sdpvar(1);
+    
+    if hvac.track_on,  zeta_track = sdpvar(Hh,1); else, zeta_track = []; end
+    if hvac.tv_on,     zeta_tv    = sdpvar(Hh,1); else, zeta_tv = []; end
+    if ev.tv_on,       zeta_ev    = sdpvar(Hh,1); else, zeta_ev = []; end 
+
+    Con = []; Cost = 0;
+
+    for k=1:Hh
+        t = tau + (k-1);
+        % 读取实时数据 (Real-Time Data)
+        if k==1, dat=W_actual; else, dat=W_forecast; end
+        pv_d = dat(1,t); wt_d = dat(2,t); ld_d = dat(3,t); 
+        cev_d= dat(4,t); h_d  = dat(5,t); lev_d= dat(6,t);
+        
+        % 物理模型
+        if k==1
+            Con = [Con; Ebat(k) == xtm1(1) + (eta_c*P_ch(k) - P_dis(k)/eta_d)*dt];
+            Con = [Con; Ehv(k)  == rho*xtm1(2) + (eta_hv*P_hv(k))*dt + h_d];
+            Con = [Con; -Rgrid <= Pgrid(k) - xtm1(3) <= Rgrid];
+        else
+            Con = [Con; Ebat(k) == Ebat(k-1) + (eta_c*P_ch(k) - P_dis(k)/eta_d)*dt];
+            Con = [Con; Ehv(k)  == rho*Ehv(k-1) + (eta_hv*P_hv(k))*dt + h_d];
+            Con = [Con; -Rgrid <= Pgrid(k) - Pgrid(k-1) <= Rgrid];
+        end
+        
+        Con = [Con; Pgrid(k) == ld_d + P_hv(k) + P_ch(k) - P_dis(k) + P_ev(k) ...
+                               - (pv_d - P_cpv(k)) - (wt_d - P_cwt(k))];
+        Con = [Con; Ebat_box(1) <= Ebat(k) <= Ebat_box(2)];
+        Con = [Con; Eh_box(1)   <= Ehv(k)  <= Eh_box(2)];
+        Con = [Con; 0<=P_ch(k)<=Pch_max; 0<=P_dis(k)<=Pdis_max];
+        Con = [Con; 0<=P_hv(k)<=Phv_max];
+        Con = [Con; lev_d <= P_ev(k) <= min(cev_d, Pev_sta)];
+        Con = [Con; 0<=P_cpv(k)<=alpha_pv*pv_d; 0<=P_cwt(k)<=alpha_wt*wt_d];
+        Con = [Con; P_ch(k)<=u(k)*Pch_max; P_dis(k)<=(1-u(k))*Pdis_max];
+        Con = [Con; Pgrid(k) == Pimp(k) - Pexp(k)];
+        Con = [Con; 0<=Pimp(k)<=Pimp_max; 0<=Pexp(k)<=Pexp_max];
+        Con = [Con; Pimp(k) <= M];
+
+        % WDRO 约束
+        A = FtA{t+1}; b = FtB{t+1};
+        if ~isempty(A), Con = [Con; A * [Ebat(k); Ehv(k); Pgrid(k)] <= b ]; end
+        
+        % --- 目标函数 ---
+        % (a) 基础能量成本
+        Cost = Cost + (c_buy(t)*Pimp(k) - c_sell(t)*Pexp(k) ...
+                       + c_cpv*P_cpv(k) + c_cwt*P_cwt(k) ...
+                       + c_deg*(P_ch(k)+P_dis(k)) ...
+                       - c_ev(t)*P_ev(k)) * dt;
+        
+        % (b) [核心] 偏差惩罚 (Deviation Penalty)
+        % 追踪日前生成的 P_ref
+        deviation = Pgrid(k) - P_ref(t);
+        Cost = Cost + lambda_dev * (deviation)^2;
+        
+        % (c) 舒适度惩罚
+        if hvac.track_on
+            Con = [Con; zeta_track(k) >= Ehv(k)-hvac.Ehv_ref(t)-hvac.delta; zeta_track(k)>=0]; 
+            Cost = Cost + hvac.lambda_track * zeta_track(k);
+        end
+        if hvac.tv_on
+             prev_hv = (k==1)*P_hv_prev + (k>1)*P_hv(max(1,k-1));
+             Con = [Con; zeta_tv(k)>=P_hv(k)-prev_hv; zeta_tv(k)>=prev_hv-P_hv(k)];
+             Cost = Cost + hvac.lambda_tv * zeta_tv(k);
+        end
+        if ev.tv_on
+             prev_ev = (k==1)*P_ev_prev + (k>1)*P_ev(max(1,k-1));
+             Con = [Con; zeta_ev(k)>=P_ev(k)-prev_ev; zeta_ev(k)>=prev_ev-P_ev(k)];
+             Cost = Cost + ev.lambda_tv * zeta_ev(k);
+        end
+    end
+    
+    Cost = Cost - c_terminal * Ebat(Hh);
+    Cost = Cost + c_peak * M;
+    
+    ops = sdpsettings('solver',solver_name,'verbose',0);
+    
+    step_timer = tic;
+    soln = optimize(Con, Cost, ops);
+    solve_time = toc(step_timer);
+    sol.solver_time(tau) = solve_time;
+    
+    if soln.problem ~= 0
+        warning('Infeasible at t=%d. Solver: %s', tau, soln.info);
+    end
+    
+    % 记录结果
+    sol.Pgrid(tau) = value(Pgrid(1)); sol.Ebat(tau)  = value(Ebat(1)); sol.Ehv(tau)   = value(Ehv(1));
+    sol.Pimp(tau)  = value(Pimp(1));  sol.Pexp(tau) = value(Pexp(1));
+    sol.Pch(tau)   = value(P_ch(1));  sol.Pdis(tau) = value(P_dis(1));
+    sol.Phv(tau)   = value(P_hv(1));  sol.Pev(tau)  = value(P_ev(1));
+    sol.Pcpv(tau)  = value(P_cpv(1)); sol.Pcwt(tau)= value(P_cwt(1));
+
+    xtm1 = [value(Ebat(1)); value(Ehv(1)); value(Pgrid(1))];
+    P_hv_prev = value(P_hv(1)); P_ev_prev = value(P_ev(1));
+    
+    % 打印状态 (增加 Plan 跟踪信息)
+    dev_val = sol.Pgrid(tau) - P_ref(tau);
+    fprintf('t=%-2d | Grid:%+6.0f | Plan:%+6.0f | Dev:%+5.0f | Time:%.2fs\n', ...
+            tau, sol.Pgrid(tau), P_ref(tau), dev_val, solve_time);
+end
+
+total_time = toc(total_timer);
+avg_time = mean(sol.solver_time);
+fprintf('求解完成。总计耗时: %.2f s, 平均单步: %.2f s\n', total_time, avg_time);
+
+%% ============ 4) 数据清洗 (Data Cleaning) ============
+noise_threshold = 1e-3;
+sol.Pcpv(abs(sol.Pcpv) < noise_threshold) = 0; sol.Pcwt(abs(sol.Pcwt) < noise_threshold) = 0;
+sol.Pimp(abs(sol.Pimp) < noise_threshold) = 0; sol.Pexp(abs(sol.Pexp) < noise_threshold) = 0;
+sol.Pgrid(abs(sol.Pgrid)< noise_threshold) = 0;
+sol.Pch(abs(sol.Pch) < noise_threshold) = 0;   sol.Pdis(abs(sol.Pdis)< noise_threshold) = 0;
+
+% 重新计算成本
+sol.cost_curt = sum((c_cpv*sol.Pcpv + c_cwt*sol.Pcwt)*dt);
+sol.cost_buy  = sum(c_buy(:) .* sol.Pimp(:) * dt);
+sol.rev_sell  = sum(c_sell(:) .* sol.Pexp(:) * dt);
+sol.rev_ev    = sum(c_ev(:) .* sol.Pev (:) * dt);
+sol.cost_deg  = sum(c_deg*(sol.Pch(:)+sol.Pdis(:))*dt);
+sol.M = (c_peak>0)*max(sol.Pimp); 
+sol.cost_peak = c_peak*sol.M;
+
+% [注意] 总成本公式中不一定要包含 Penalty (属于内部考核)，但为了分析可加上
+sol.cost_penalty = lambda_dev * sum((sol.Pgrid - P_ref).^2) * dt;
+sol.cost = sol.cost_buy - sol.rev_sell - sol.rev_ev + sol.cost_curt + sol.cost_deg + sol.cost_peak; % + sol.cost_penalty;
+
+sol.Pref = P_ref; % 保存基准
+
+%% ============ 5) 绘图 (Visuals - 保持原有风格) ============
+ms_set_style();
+t  = (1:N)';
+% 配色：深蓝(买/充)，砖红(卖/放)，绿色(电量)，紫色(EV)，浅蓝(HVAC)
+clr = struct('grid',[0.1 0.1 0.1], 'imp',[0 0.45 0.74], 'exp',[0.85 0.33 0.1], ...
+             'ch',[0 0.45 0.74], 'dis',[0.85 0.33 0.1], 'ebat',[0 0.5 0], ...
+             'hv',[0.2 0.6 1], 'ev',[0.58 0.4 0.74], 'cpv',[0.93 0.69 0.13], 'cwt',[0.3 0.75 0.93], ...
+             'plan', [0.4 0.4 0.4]); % 新增计划线颜色(灰色)
+
+figure('Name', '10MW VPP 调度结果 (Two-Stage)', 'Position', [100 100 1200 600]);
+tl = tiledlayout(2,3,'TileSpacing','compact','Padding','compact');
+title(tl,'10MW VPP 偏差结算机制调度结果 (Day-Ahead vs Real-Time)');
+
+% (1) 联络线功率 Grid Exchange (增加计划线)
+nexttile; hold on; box on; grid on;
+h1 = area(t, -sol.Pexp, 'FaceColor', clr.exp, 'FaceAlpha', 0.25, 'EdgeColor','none');
+h2 = area(t,  sol.Pimp, 'FaceColor', clr.imp, 'FaceAlpha', 0.25, 'EdgeColor','none');
+h3 = plot(t, sol.Pgrid,'-','Color', clr.grid,'LineWidth',1.6);
+% [新增] 绘制日前计划线
+h4 = plot(t, sol.Pref, '--', 'Color', clr.plan, 'LineWidth', 1.5); 
+yline(0,'k:'); ylabel('功率 (kW)'); title('电网交互功率 (PCC)');
+legend([h1, h2, h3, h4], {'向电网售电', '从电网买电', '实时净交换', '日前计划基准'}, ...
+       'Location', 'northoutside', 'Orientation', 'horizontal', 'Box', 'off');
+
+% (2) 储能 BESS
+nexttile; hold on; box on; grid on;
+b = bar(t, [sol.Pch, -sol.Pdis], 'stacked', 'BarWidth', 0.8);
+b(1).FaceColor=clr.ch; b(1).EdgeColor='none'; b(2).FaceColor=clr.dis; b(2).EdgeColor='none';
+yyaxis right; 
+h_soc = plot(t, sol.Ebat, '.-', 'Color', clr.ebat, 'LineWidth',1.6);
+ax=gca; ax.YColor=clr.ebat; ylabel('能量 (kWh)'); ylim(Ebat_box.*[0.98 1.02]);
+yyaxis left; ylabel('功率 (kW)'); title('储能系统 (BESS)');
+legend([b(1), b(2), h_soc], {'充电功率', '放电功率', '电池电量(SOC)'}, 'Location', 'northoutside', 'Orientation', 'horizontal', 'Box', 'off');
+
+% (3) 柔性负荷 Flex Loads
+nexttile; hold on; box on; grid on;
+h_hv = plot(t, sol.Phv,'-','Color',clr.hv,'LineWidth',1.6);
+h_ev = plot(t, sol.Pev,'-','Color',clr.ev,'LineWidth',1.6);
+ylabel('功率 (kW)'); title('柔性负荷响应');
+legend([h_hv, h_ev], {'空调功率 (HVAC)', '电动汽车 (EV)'}, 'Location', 'northoutside', 'Orientation', 'horizontal', 'Box', 'off');
+
+% (4) 热储能 Thermal Energy
+nexttile; hold on; box on; grid on;
+h_th = plot(t, sol.Ehv,'-','Color',clr.hv,'LineWidth',1.6);
+yline(Eh_box(1),'--','Color',[.5 .5 .5]); yline(Eh_box(2),'--','Color',[.5 .5 .5]);
+ylabel('热量 (kWh)'); title('空调热储能状态');
+legend(h_th, {'室内热储能 (对应温度)'}, 'Location', 'northoutside', 'Box', 'off');
+
+% (5) 弃电 Curtailment
+nexttile; hold on; box on; grid on;
+h_cpv = area(t, sol.Pcpv, 'FaceColor', clr.cpv, 'FaceAlpha',0.3, 'EdgeColor','none');
+h_cwt = area(t, sol.Pcwt, 'FaceColor', clr.cwt, 'FaceAlpha',0.3, 'EdgeColor','none');
+ylabel('功率 (kW)'); title('新能源弃电');
+legend([h_cpv, h_cwt], {'光伏弃电', '风电弃电'}, 'Location', 'northoutside', 'Orientation', 'horizontal', 'Box', 'off');
+
+% (6) 成本简报 Summary (更新内容)
+nexttile; axis off;
+dev_energy = sum(abs(sol.Pgrid - sol.Pref)) * dt; % 总偏差电量
+txt = sprintf(['成本统计 (Total Cost):\n' ...
+               '总成本: %.2f 元\n' ...
+               '  - 购电成本: %.2f 元\n' ...
+               '  - 售电收益: %.2f 元\n\n' ...
+               '计划跟踪 (Tracking):\n' ...
+               '  - 总偏差电量: %.2f kWh\n' ...
+               '  - 偏差惩罚额: %.2f 元'], ...
+               sol.cost, sol.cost_buy, sol.rev_sell, ...
+               dev_energy, sol.cost_penalty);
+text(0.1,0.5, txt, 'Units','normalized', 'FontSize',11, 'FontName','Microsoft YaHei'); 
+end
+
+%% 辅助函数
+function v = get_opt(s, n, d), if isfield(s,n) && ~isempty(s.(n)), v=s.(n); else, v=d; end, end
+function [Tbl, FtA, FtB] = readFtCSV(csv_file)
+    Tbl = readtable(csv_file);
+    Tmax = max(Tbl.t); FtA=cell(Tmax+1,1); FtB=cell(Tmax+1,1);
+    for tt=0:Tmax
+        idx = find(Tbl.t==tt);
+        if ~isempty(idx), FtA{tt+1}=[Tbl.a_Ebat(idx), Tbl.a_Ehv(idx), Tbl.a_Pgrid(idx)]; FtB{tt+1}=Tbl.b(idx); end
+    end
+end
+function hvac = get_hvac_opts(opt, Eh_box_real)
+    hvac.track_on = get_opt(opt,'hvac_track_on',false);
+    hvac.tv_on    = get_opt(opt,'hvac_tv_on',true);
+    hvac.margin_on= get_opt(opt,'hvac_margin_on',false);
+    hvac.lambda_track = 0.02; hvac.lambda_tv = 0.1; hvac.delta = 2;
+    hvac.m_dn = 5; hvac.m_up = 5;
+    mid = mean(Eh_box_real); def_ref = mid * ones(1,24); 
+    hvac.Ehv_ref = get_opt(opt,'Ehv_ref', def_ref);
+    if length(hvac.Ehv_ref)==1, hvac.Ehv_ref=repmat(hvac.Ehv_ref,1,24); end
+end
+function ev = get_ev_opts(opt)
+    ev.tv_on = get_opt(opt,'ev_tv_on',true);
+    ev.lambda_tv = 0.01; 
+end
+function ms_set_style()
+    set(groot,'defaultFigureColor','w'); set(groot,'defaultAxesFontSize',11);
+    set(groot,'defaultAxesBox','on'); set(groot,'defaultAxesGridAlpha',0.2);
+end
+

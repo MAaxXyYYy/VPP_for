@@ -1,0 +1,761 @@
+function region_reservation_WDRO_EVmin_v1()
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%  region_reservation_WDRO_EVmin_v1.m
+%  口径：Wasserstein-DRO（W1，对偶范数 L_inf），只收缩“带不确定右端”的不等式
+%  状态：x = [E_bat, E_hv, P_grid]
+%  方法：N步回溯 + Phase-I（Psl违约度最小化）+ 次梯度切面（等式±/爬坡±/reach）
+%  不确定：w_t = [Ppv, Pwt, Ld, Ccap, H, L_ev]（6维；新增 EV 最小功率需求 L_ev）
+%  收缩：m = rho * || S * a_ξ ||_*（此处 * 取 L_inf），应用于：
+%        • HVAC 可达带上下沿（H 的不确定）
+%        • EV 并发上限 P_ev ≤ Ccap
+%        • EV 最小功率下界 P_ev ≥ L_ev（等价 -P_ev + L_ev ≤ 0）
+%        • PV/WT 弃电上限（P_cpv ≤ α_pv*Ppv 等）
+%  产物：① 每时段 3D 可视化 ② CSV 导出 Ax<=b ③ wdro_debug.mat 复现包
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+clear; clc; rng(1);
+
+%% ======================== 0) 参数与示例数据 =============================
+N   = 12;         % 时段数（t = 0..N-1；回溯含 t=N 终端）
+dt  = 1.0;        % h
+Rgrid = 60;       % 并网爬坡（|P_grid(t)-P_grid(t-1)| ≤ Rgrid）
+
+% --- BESS ---
+eta_c    = 0.95;                 % 充电效率
+eta_d    = 0.95;                 % 放电效率
+Ebat_box = [20 100];             % kWh
+Pch_max  = 50;                   % kW
+Pdis_max = 50;                   % kW
+Ebat_tar = 55;                   % 期末目标（给回溯方向）
+Ebat_tar = min(max(Ebat_tar,Ebat_box(1)),Ebat_box(2));
+
+% --- HVAC (1R1C 能量坐标) ---
+rho_hv  = 0.85;                  % = e^{-Δt/(RC)}
+eta_hv  = 2.5;                   % ≈ COP
+Eh_box  = [5 100];               % kWh
+Phv_max = 50;                    % kW
+H_seq   = -2.0 + 1.2*sin(linspace(0,pi,N));  % 作用于 t=1..N（名义）
+
+% --- EV 并发上限（外部递推，不进状态）---
+Cev_box = [0 60];                % kW
+Pev_sta = 40;                    % 站侧硬上限 kW
+Cev0    = 20;                    % kW
+A_seq   = [10 12 14 16 18 10  8  6  4  3  2  2 ];
+D_seq   = [ 1  2  3  5  8 12 10  9  8  6  5  4 ];
+Cev_cap = zeros(1,N);
+Cev_cap(1) = min(max(Cev0 + A_seq(1) - D_seq(1), Cev_box(1)), Cev_box(2));
+for t=2:N
+    Cev_cap(t) = min(max(Cev_cap(t-1) + A_seq(t) - D_seq(t), Cev_box(1)), Cev_box(2));
+end
+
+% --- EV 最小功率需求（名义） ---
+beta_ev  = 0.25;                     % 保障比例（可调：0.2~0.4）
+Lev_seq  = max(0, beta_ev * Cev_cap); % kW
+
+% --- PCC 交换功率（第三维盒） ---
+Pimp_max = 100;                  % 购电上限（+）
+Pexp_max = 60;                   % 售电上限（|−|）
+Pgrid_box= [-Pexp_max, Pimp_max];
+
+% --- 可弃电比例 ---
+alpha_pv = 0.10;                 % P_curt,pv ≤ α_pv * Ppv_avail
+alpha_wt = 0.10;                 % P_curt,wt ≤ α_wt * Pwt_avail
+
+% ---------------- Wasserstein-DRO：样本驱动半径配置 ---------------------
+WD.Nsamp = 80;       % 每时段合成样本数
+WD.rho   = 2.6;      % 保守度旋钮（W 球半径标度）
+WD.scale = 'mad';    % 尺度估计：'mad' | 'iqr' | 'std'
+% 合成样本的波动（工程尺度；无历史数据）
+WD.sig_rel_pv = 0.20;  % PV 相对 20%
+WD.sig_rel_wt = 0.12;  % WT 相对 12%
+WD.sig_abs_ld = 12;    % 负荷绝对 12 kW
+WD.sig_abs_ce = 5;     % EV 并发绝对 5 kW
+WD.sig_abs_h  = 0.6;   % H 绝对 0.6
+WD.sig_abs_lev= 4;     % EV 最小功率需求绝对 4 kW（NEW）
+% 各维相关性（5×5 给 pv/wt/ld/ce/h；L_ev 新增维默认独立）
+WD.R = [ 1.00  0.25 -0.40  0.00  0.00;
+         0.25  1.00 -0.20  0.00  0.00;
+        -0.40 -0.20  1.00  0.20 -0.20;
+         0.00  0.00  0.20  1.00  0.00;
+         0.00  0.00 -0.20  0.00  1.00 ];
+
+% --- 名义时序（t=1..N） ---
+Pv_seq = [  0  15  60 140 210 260 300 260 200 130  70  15 ];
+Wt_seq = [ 85  90  95 105 115 120 115 105  95  90  85  80 ];
+Ld_seq = [175 185 195 215 235 255 245 235 225 210 195 185 ];
+
+% w_t = [Ppv; Pwt; Ld; Ccap; H; L_ev]
+w_seq = [ Pv_seq; Wt_seq; Ld_seq; Cev_cap; H_seq; Lev_seq ];
+
+% ---------- 稳态化阈值 ----------
+FEAS_TOL  = 5e-3;     % 视为可行的松弛阈值
+CUT_MIN   = 1e-2;     % 视为收敛的最小违约
+CUT_DEEP  = 0.35;     % 深切比例
+MERGE_TOL = 1e-6;     % 顶点合并容差
+V_CAP     = 64;       % 顶点上限
+
+% ---- 求解器 ----
+SOLVER = 'cplex';  % 可改 'gurobi'/'linprog'
+opt = sdpsettings('solver',SOLVER,'verbose',0,'cachesolvers',1);
+switch SOLVER
+    case 'cplex'
+        opt.cplex.display   = 0;
+        opt.cplex.timelimit = 3;
+    case 'gurobi'
+        opt.gurobi.OutputFlag = 0;
+        opt.gurobi.TimeLimit  = 3;
+end
+
+% —— WD 对偶范数：linf (对应 W1 的对偶) ——
+DUAL_NORM = 'linf';
+USE_WD_CTRL = true;   % 对 EV/PV/WT 限制以及 reach 上下沿应用 WD 收缩
+
+%% ======================== 1) 容器 ======================================
+Vcell  = cell(N+1,1);     % 每个时刻的顶点集合
+planes = cell(N+1,1);     % 每个时刻的半空间 {n,c}: n'*x >= c
+WDDBG.eps = nan(6,N); WDDBG.sc = nan(6,N); WDDBG.Xi = cell(1,N);
+
+%% ======================== 2) 终端集合初始化 (t = N) ====================
+Vcell{N+1}  = allcomb([Ebat_tar Ebat_box(2)], Eh_box, Pgrid_box); % 盒两点×Eh_box×Pgrid_box
+planes{N+1} = hull_to_planes(Vcell{N+1}, MERGE_TOL);
+if isempty(Vcell{N+1})
+    fprintf('Terminal feasible set F_%d is EMPTY. Propagate emptiness.\n', N);
+    for tau = 1:N, Vcell{tau} = []; planes{tau} = {}; end
+    return;
+end
+
+%% ======================== 3) 回溯：t = N..1 ============================
+for t = N:-1:1
+    fprintf('\n================  Backward step t = %d  ================\n', t);
+
+    idx_next = t+1;   % 对应 x_t
+    idx_prev = t;     % 对应 x_{t-1}
+
+    if isempty(Vcell{idx_next})
+        fprintf('F_%d is EMPTY -> Propagate emptiness to F_%d ... F_0 and stop.\n', t, t-1);
+        for tau = 1:idx_prev, Vcell{tau} = []; planes{tau} = {}; end
+        break;
+    end
+
+    % 盒定义
+    Ebat2_box = Ebat_box; Eh2_box = Eh_box; Pgrid2_box = Pgrid_box;
+    % 初始顶点：盒的8点
+    Vcell{idx_prev} = allcomb(Ebat_box, Eh_box, Pgrid_box);
+
+    % 本步扰动（名义）
+    Ppv  = max(0, w_seq(1,t));
+    Pwt  = max(0, w_seq(2,t));
+    Ld   = w_seq(3,t);
+    Ccap = max(0, w_seq(4,t));
+    H    = w_seq(5,t);
+    Lev  = max(0, w_seq(6,t));
+    w_nom= [Ppv; Pwt; Ld; Ccap; H; Lev];
+
+    % ========= 用合成样本逐维标定 WD 半径 ε =========
+    Pv_box = [0, max(Pv_seq)*1.2];
+    Wt_box = [0, max(Wt_seq)*1.2];
+    Ld_box = [min(Ld_seq)*0.7, max(Ld_seq)*1.3];
+    Ce_box = Cev_box;
+    H_box  = [min(H_seq)-2, max(H_seq)+2];
+    Lev_box= [0, Pev_sta];
+
+    Xi = wd_local_synth(w_nom.', WD, Pv_box, Wt_box, Ld_box, Ce_box, H_box, Lev_box);  % Nsamp×6
+    eps_vec = wd_eps_from_samples(Xi, w_nom.', WD); % = ρ * scale
+    sc_vec  = eps_vec / WD.rho;                      % 逐维尺度（供 ||S a||_*）
+    WDDBG.eps(:,t) = eps_vec(:);
+    WDDBG.sc(:,t)  = sc_vec(:);
+    WDDBG.Xi{t}    = Xi;
+
+    % 继承面活跃性筛选（离当前盒太远的面先丢掉）
+    planes_next_active = {};
+    if ~isempty(planes{idx_next})
+        box_now = [Ebat2_box; Eh2_box; Pgrid2_box];
+        for p = 1:size(planes{idx_next},1)
+            n = planes{idx_next}{p,1}; c = planes{idx_next}{p,2};
+            if plane_active_in_box(n, c, box_now, 5)
+                planes_next_active(end+1,:) = {n,c}; %#ok<AGROW>
+            end
+        end
+    end
+
+    % 迭代切割
+    MAX_ITER = 200; iter = 0;
+    while iter < MAX_ITER
+        iter = iter + 1;
+        fprintf('-- iter %-3d  |V|=%d\n', iter, size(Vcell{idx_prev},1));
+        allFeasible = true;
+
+        for v = 1:size(Vcell{idx_prev},1)
+            xprev = Vcell{idx_prev}(v,:).';
+
+            % 违约度测试（快）
+            vio = dualFeas_vio_wdro( ...
+                    xprev, w_nom, sc_vec, WD.rho, DUAL_NORM, ...
+                    eta_c, eta_d, rho_hv, eta_hv, dt, ...
+                    Pch_max, Pdis_max, Phv_max, Pev_sta, Rgrid, ...
+                    alpha_pv, alpha_wt, ...
+                    Ebat2_box, Eh2_box, Pgrid2_box, planes_next_active, USE_WD_CTRL, opt);
+
+            if vio <= FEAS_TOL
+                continue;   % 可行
+            end
+
+            % 生成切面：等式±、爬坡±、reach（上下沿）的对偶次梯度
+            [~, n, c, psl_here] = dualFeas_subgrad_wdro( ...
+                    xprev, w_nom, sc_vec, WD.rho, DUAL_NORM, ...
+                    eta_c, eta_d, rho_hv, eta_hv, dt, ...
+                    Pch_max, Pdis_max, Phv_max, Pev_sta, Rgrid, ...
+                    alpha_pv, alpha_wt, ...
+                    Ebat2_box, Eh2_box, Pgrid2_box, planes_next_active, USE_WD_CTRL, opt);
+
+            d_bad = n.'*xprev - c;
+            fprintf('   ✘ v=%-3d xprev=%s  worst Psl=%.4g  (d_bad=%.4g)\n', ...
+                    v, mat2str(xprev.',5), max(vio,psl_here), d_bad);
+
+            % 深切
+            c = c + CUT_DEEP * max(vio, psl_here);
+
+            % 切割
+            V_before        = Vcell{idx_prev};
+            Vcell{idx_prev} = cutPoly(Vcell{idx_prev}, n, c, MERGE_TOL);
+
+            % 收包 + 顶点上限
+            if size(Vcell{idx_prev},1) >= 4
+                try
+                    K = qhull3(Vcell{idx_prev});
+                    Vcell{idx_prev} = unique(Vcell{idx_prev}(unique(K),:),'rows');
+                catch
+                end
+            end
+            if size(Vcell{idx_prev},1) > V_CAP
+                Vcell{idx_prev} = reconvexify_dir(Vcell{idx_prev}, V_CAP);
+            end
+            fprintf('      after cut |V| %d -> %d\n', size(V_before,1), size(Vcell{idx_prev},1));
+
+            allFeasible = false;
+            break;  % 本轮只切一次
+        end
+
+        drawnow limitrate nocallbacks; pause(0);
+        if allFeasible || size(Vcell{idx_prev},1)==0, break; end
+
+        % 若本轮未发现“足够大的”违约，视为收敛
+        if ~allFeasible && size(Vcell{idx_prev},1)>0
+            mx = -inf;
+            for vv=1:size(Vcell{idx_prev},1)
+                mx = max(mx, dualFeas_vio_wdro( ...
+                    Vcell{idx_prev}(vv,:).', w_nom, sc_vec, WD.rho, DUAL_NORM, ...
+                    eta_c, eta_d, rho_hv, eta_hv, dt, ...
+                    Pch_max, Pdis_max, Phv_max, Pev_sta, Rgrid, ...
+                    alpha_pv, alpha_wt, ...
+                    Ebat2_box, Eh2_box, Pgrid2_box, planes_next_active, USE_WD_CTRL, opt));
+            end
+            if mx <= CUT_MIN, break; end
+        end
+    end
+
+    % 更新继承面
+    if size(Vcell{idx_prev},1) >= 4
+        planes{idx_prev} = hull_to_planes(Vcell{idx_prev}, MERGE_TOL);
+    else
+        planes{idx_prev} = {};
+    end
+    fprintf('Converged at t=%d: |V(t-1)| = %d\n', t, size(Vcell{idx_prev},1));
+end
+
+%% ======================== 4) 导出 CSV（Ax <= b） =======================
+rows3d = {};
+for tt = 0:N
+    P = planes{tt+1};
+    if isempty(P), continue; end
+    for p = 1:size(P,1)
+        n = P{p,1}; c = P{p,2};
+        a = -n(:).';  b = -c;               % a*x <= b
+        rows3d(end+1,:) = {tt, a(1), a(2), a(3), b}; %#ok<AGROW>
+    end
+end
+if ~isempty(rows3d)
+    T3 = cell2table(rows3d,'VariableNames',{'t','a_Ebat','a_Ehv','a_Pgrid','b'});
+    writetable(T3,'region_vpp3D_WDRO.csv');
+    fprintf('已保存 3D 运行域不等式到文件：region_vpp3D_WDRO.csv\n');
+else
+    fprintf('注意：无可导出的半空间（planes 为空）。\n');
+end
+
+%% ======================== 5) 可视化 ========================
+figure('Name','Feasible Regions of x=[E_{bat},E_{hv},P_{grid}]',...
+       'Position',[60 60 1400 820],'Color','w');
+
+LAV = [0.72 0.70 0.96];   % 面色（淡紫）
+EDG = [0.55 0.55 0.75];   % 线色（灰紫）
+FA  = 0.25;               % 面透明度
+EA  = 0.25;               % 线透明度
+
+rows = 3; cols = 5;       % t = 0..12 共 13 幅
+allPts = vertcat(Vcell{:}); if isempty(allPts), allPts = [0 0 0]; end
+xlim_all = [min(allPts(:,1)) max(allPts(:,1))];
+ylim_all = [min(allPts(:,2)) max(allPts(:,2))];
+zlim_all = [min(allPts(:,3)) max(allPts(:,3))];
+
+for tt = 0:N
+    Vpoly = Vcell{tt+1};
+
+    ax = subplot(rows, cols, tt+1);
+    hold(ax,'on'); box(ax,'on'); grid(ax,'on');
+    view(ax,135,28);
+    xlabel(ax,'E_{bat} (kWh)'); ylabel(ax,'E_{hv} (kWh)'); zlabel(ax,'P_{grid} (kW)');
+    title(ax, sprintf('t = %d', tt));
+    axis(ax,'vis3d'); axis(ax,'tight');
+    xlim(ax, xlim_all); ylim(ax, ylim_all); zlim(ax, zlim_all);
+
+    if isempty(Vpoly)
+        text(ax, 0.3, 0.5, 0.5, '∅', 'Units','normalized','FontSize',14);
+        continue;
+    end
+
+    % 统一容差去重 + 凸包
+    scale = max(1, max(abs(Vpoly),[],'all'));
+    Vpoly = uniquetol(Vpoly, MERGE_TOL*scale, 'ByRows', true);
+
+    if size(Vpoly,1) >= 4
+        try, K = qhull3(Vpoly); catch, K = []; end
+    else
+        K = [];
+    end
+
+    if ~isempty(K)
+        patch('Faces',K,'Vertices',Vpoly,...
+              'FaceColor',LAV,'EdgeColor',EDG,...
+              'FaceAlpha',FA,'EdgeAlpha',EA,'LineWidth',0.6,...
+              'FaceLighting','none','SpecularStrength',0,...
+              'DiffuseStrength',1,'AmbientStrength',1,...
+              'Parent',ax);
+
+        % 只画外边界线段避免三角网格过密
+        Eedges = planar_boundary_edges(Vpoly, K);
+        for e = 1:size(Eedges,1)
+            idx = Eedges(e,:);
+            plot3(ax, Vpoly(idx,1), Vpoly(idx,2), Vpoly(idx,3), '-', ...
+                  'Color', EDG, 'LineWidth', 0.6, 'HandleVisibility','off');
+        end
+    end
+end
+
+% 关闭空余子图
+for k = (N+2):(rows*cols)
+    subplot(rows, cols, k); axis off;
+end
+
+% ------- 保存调参与复现材料 -------
+WDDBG.w_seq = w_seq; WDDBG.params = struct('dt',dt,'Rgrid',Rgrid, ...
+    'eta_c',eta_c,'eta_d',eta_d,'Ebat_box',Ebat_box,'Pch_max',Pch_max,'Pdis_max',Pdis_max, ...
+    'rho_hv',rho_hv,'eta_hv',eta_hv,'Eh_box',Eh_box,'Phv_max',Phv_max, ...
+    'Cev_box',Cev_box,'Pev_sta',Pev_sta,'Pgrid_box',Pgrid_box, ...
+    'alpha_pv',alpha_pv,'alpha_wt',alpha_wt,'WD',WD, 'DUAL_NORM',DUAL_NORM);
+save('wdro_debug.mat','WDDBG','Vcell','planes','-v7');
+fprintf('已保存调参与复现文件：wdro_debug.mat\n');
+
+end % ======= 主函数结束 =======
+
+
+%% ========================= 违约度（相对WD基线） =========================
+function vio = dualFeas_vio_wdro(xprev, w, sc_vec, rho_wd, dual_norm, ...
+    eta_c,eta_d,rho_hv,eta_hv,dt, Pch_max,Pdis_max,Phv_max,Pev_sta,Rgrid, ...
+    alpha_pv,alpha_wt, Ebat2_box,Eh2_box,Pgrid2_box, planes_next, USE_WD_CTRL, opt)
+
+% controls & state at t
+P_ch = sdpvar(1); 
+P_dis= sdpvar(1); 
+P_hv = sdpvar(1); 
+P_ev = sdpvar(1);
+P_cpv= sdpvar(1);  % PV curtail
+P_cwt= sdpvar(1);  % WT curtail
+u    = sdpvar(1);  % 互斥放松
+x    = sdpvar(3,1); 
+Psl  = sdpvar(1);  % Phase I slack
+
+Ppv = max(0,w(1)); 
+Pwt = max(0,w(2)); 
+Ld  = w(3); 
+Ccap= max(0,w(4)); 
+H   = w(5);
+Lev = max(0,w(6));
+
+% —— WD shrink 系数（只用于“不等式收缩”）——
+m_H   = wd_shrink([0 0 0 0 1 0],          sc_vec, rho_wd, dual_norm);   % reach 上下沿（H）
+m_ce  = wd_shrink([0 0 0 -1 0 0],         sc_vec, rho_wd, dual_norm);   % EV 并发上限
+m_pv  = wd_shrink([-alpha_pv 0 0 0 0 0],  sc_vec, rho_wd, dual_norm);   % PV 弃电上限
+m_wt  = wd_shrink([0 -alpha_wt 0 0 0 0],  sc_vec, rho_wd, dual_norm);   % WT 弃电上限
+m_lev = wd_shrink([0 0 0 0 0 1],          sc_vec, rho_wd, dual_norm);   % EV 最小功率下界
+
+% ======= 状态等式（名义，不收缩） + 功率平衡等式（名义，不收缩） =======
+g_eq = [ ...
+   x(1)-xprev(1) - (eta_c*P_ch*dt - (1/eta_d)*P_dis*dt);   % E_bat 等式 +
+  -x(1)+xprev(1) + (eta_c*P_ch*dt - (1/eta_d)*P_dis*dt);   % E_bat 等式 -
+   x(2)-rho_hv*xprev(2) - (eta_hv*P_hv*dt + H);            % E_hv 等式 +
+  -x(2)+rho_hv*xprev(2) + (eta_hv*P_hv*dt + H)];           % E_hv 等式 -
+balance = x(3) - Ld - P_hv + (P_dis - P_ch) - P_ev + (Ppv - P_cpv) + (Pwt - P_cwt);
+g_eq    = [ g_eq; balance; -balance ];                      % 功率平衡等式 ±（名义）
+F_eq    = (g_eq <= Psl);
+
+% 爬坡（等式切面来源之一）
+g_ramp = [ x(3)-xprev(3)-Rgrid; -x(3)+xprev(3)-Rgrid ];
+F_ramp = (g_ramp<=Psl);
+
+% 可达带（不等式；HVAC 上下沿均收缩）
+g_reach = [ ...
+   x(1)-xprev(1)-eta_c*Pch_max*dt;                     % ΔE_bat ≤ η_c Pch_max Δt
+  -x(1)+xprev(1)-(dt/eta_d)*Pdis_max;                  % -ΔE_bat ≤ -Δt/η_d Pdis_max
+   x(2)-rho_hv*xprev(2)-(H+eta_hv*Phv_max*dt) - m_H;   % E_hv 上沿（收缩）
+  -x(2)+rho_hv*xprev(2)+H - m_H ];                     % E_hv 下沿（收缩, NEW）
+F_reach = (g_reach <= Psl);
+
+% 盒
+F_box = [ x(1)-Ebat2_box(2)<=Psl; -x(1)+Ebat2_box(1)<=Psl; ...
+          x(2)-Eh2_box(2)<=Psl;   -x(2)+Eh2_box(1)<=Psl;   ...
+          x(3)-Pgrid2_box(2)<=Psl; -x(3)+Pgrid2_box(1)<=Psl ];
+
+% 控制与互斥放松 + 不确定性收缩
+F_ctrl = [ -P_ch<=Psl; P_ch-Pch_max<=Psl; ...
+           -P_dis<=Psl; P_dis-Pdis_max<=Psl; ...
+           -P_hv<=Psl;  P_hv-Phv_max<=Psl; ...
+           -P_ev<=Psl;  P_ev-Pev_sta<=Psl; ...
+           -P_cpv<=Psl; -P_cwt<=Psl; ...
+           -u<=Psl; u-1<=Psl; Psl>=0; ...
+           P_ch - u*Pch_max <= Psl; ...
+           P_dis - (1-u)*Pdis_max <= Psl ];
+
+if USE_WD_CTRL
+    F_ctrl = [F_ctrl; ...
+        P_ev  - Ccap          <= Psl - m_ce;  ...   % 上界收缩
+        -P_ev + Lev           <= Psl - m_lev; ...   % 下界收缩（NEW）
+        P_cpv - alpha_pv*Ppv  <= Psl - m_pv;  ...
+        P_cwt - alpha_wt*Pwt  <= Psl - m_wt ];
+else
+    F_ctrl = [F_ctrl; ...
+        P_ev  - Ccap          <= Psl; ...
+        -P_ev + Lev           <= Psl; ...
+        P_cpv - alpha_pv*Ppv  <= Psl; ...
+        P_cwt - alpha_wt*Pwt  <= Psl ];
+end
+
+% 继承面
+F_plane = [];
+if ~isempty(planes_next)
+    for p=1:size(planes_next,1)
+        F_plane=[F_plane; planes_next{p,1}'*x >= planes_next{p,2}]; %#ok<AGROW>
+    end
+end
+
+F = [F_eq; F_ramp; F_reach; F_box; F_ctrl; F_plane];
+optimize(F,Psl,opt);
+vio = value(Psl);
+end
+
+
+%% ========================= 次梯度切面（等式±/爬坡±/reach） ==============
+function [ok,n,c,psl] = dualFeas_subgrad_wdro( ...
+        xprev, w, sc_vec, rho_wd, dual_norm, ...
+        eta_c, eta_d, rho_hv, eta_hv, dt, ...
+        Pch_max, Pdis_max, Phv_max, Pev_sta, Rgrid, ...
+        alpha_pv, alpha_wt, ...
+        Ebat2_box, Eh2_box, Pgrid2_box, planes_next, USE_WD_CTRL, opt)
+
+% 决策
+P_ch = sdpvar(1); 
+P_dis= sdpvar(1); 
+P_hv = sdpvar(1); 
+P_ev = sdpvar(1);
+P_cpv= sdpvar(1); 
+P_cwt= sdpvar(1); u    = sdpvar(1); 
+x    = sdpvar(3,1); 
+Psl  = sdpvar(1);
+
+Ppv = max(0,w(1)); 
+Pwt = max(0,w(2)); 
+Ld  = w(3); 
+Ccap= max(0,w(4)); 
+H   = w(5);
+Lev = max(0,w(6));
+
+% —— 用于不等式收缩的 m（等式不用）——
+m_H   = wd_shrink([0 0 0 0 1 0],          sc_vec, rho_wd, dual_norm);
+m_ce  = wd_shrink([0 0 0 -1 0 0],         sc_vec, rho_wd, dual_norm);
+m_pv  = wd_shrink([-alpha_pv 0 0 0 0 0],  sc_vec, rho_wd, dual_norm);
+m_wt  = wd_shrink([0 -alpha_wt 0 0 0 0],  sc_vec, rho_wd, dual_norm);
+m_lev = wd_shrink([0 0 0 0 0 1],          sc_vec, rho_wd, dual_norm);
+
+% 等式（名义）
+g_eq = [ ...
+   x(1)-xprev(1) - (eta_c*P_ch*dt - (1/eta_d)*P_dis*dt);
+  -x(1)+xprev(1) + (eta_c*P_ch*dt - (1/eta_d)*P_dis*dt);
+   x(2)-rho_hv*xprev(2) - (eta_hv*P_hv*dt + H);
+  -x(2)+rho_hv*xprev(2) + (eta_hv*P_hv*dt + H)];
+balance = x(3) - Ld - P_hv + (P_dis - P_ch) - P_ev + (Ppv - P_cpv) + (Pwt - P_cwt);
+g_eq    = [ g_eq; balance; -balance ];
+F_eq    = (g_eq <= Psl);
+
+% 爬坡
+g_ramp=[ x(3)-xprev(3)-Rgrid; -x(3)+xprev(3)-Rgrid ];
+F_ramp=(g_ramp<=Psl);
+
+% reach（上下沿均收缩）
+g_reach = [ ...
+   x(1)-xprev(1)-eta_c*Pch_max*dt;
+  -x(1)+xprev(1)-(dt/eta_d)*Pdis_max;
+   x(2)-rho_hv*xprev(2)-(H+eta_hv*Phv_max*dt) - m_H;
+  -x(2)+rho_hv*xprev(2)+H - m_H ];
+F_reach = (g_reach<=Psl);
+
+% 盒
+F_box = [ x(1)-Ebat2_box(2)<=Psl; -x(1)+Ebat2_box(1)<=Psl; ...
+          x(2)-Eh2_box(2)<=Psl;   -x(2)+Eh2_box(1)<=Psl;   ...
+          x(3)-Pgrid2_box(2)<=Psl; -x(3)+Pgrid2_box(1)<=Psl ];
+
+% 控制与互斥
+F_ctrl = [ -P_ch<=Psl; P_ch-Pch_max<=Psl; ...
+           -P_dis<=Psl; P_dis-Pdis_max<=Psl; ...
+           -P_hv<=Psl;  P_hv-Phv_max<=Psl; ...
+           -P_ev<=Psl;  P_ev-Pev_sta<=Psl; ...
+           -P_cpv<=Psl; -P_cwt<=Psl; ...
+           -u<=Psl; u-1<=Psl; Psl>=0; ...
+           P_ch - u*Pch_max <= Psl; ...
+           P_dis - (1-u)*Pdis_max <= Psl ];
+
+if USE_WD_CTRL
+    F_ctrl = [F_ctrl; ...
+        P_ev  - Ccap          <= Psl - m_ce;  ...
+        -P_ev + Lev           <= Psl - m_lev; ...
+        P_cpv - alpha_pv*Ppv  <= Psl - m_pv;  ...
+        P_cwt - alpha_wt*Pwt  <= Psl - m_wt ];
+else
+    F_ctrl = [F_ctrl; ...
+        P_ev  - Ccap          <= Psl; ...
+        -P_ev + Lev           <= Psl; ...
+        P_cpv - alpha_pv*Ppv  <= Psl; ...
+        P_cwt - alpha_wt*Pwt  <= Psl ];
+end
+
+% 继承面
+F_plane=[];
+if ~isempty(planes_next)
+    for p=1:size(planes_next,1)
+        F_plane=[F_plane; planes_next{p,1}'*x >= planes_next{p,2}]; %#ok<AGROW>
+    end
+end
+
+F=[F_eq; F_ramp; F_reach; F_box; F_ctrl; F_plane];
+optimize(F,Psl,opt); 
+psl=value(Psl);
+
+ok = (psl <= 1e-6);
+if ok
+    n=[]; c=[]; return;
+end
+
+% ========= 只用 等式± / 爬坡± / reach 的对偶生成切面 =========
+gamma_eq    = max(value(dual(F_eq)),0);
+gamma_ramp  = max(value(dual(F_ramp)),0);
+gamma_reach = max(value(dual(F_reach)),0);
+
+% 对应每组约束中“g(x,xprev) <= Psl”对 xprev 的系数矩阵 Cprev
+% 等式：顺序与 g_eq 对齐（6条：Ebat±、Ehv±、balance±）
+Cprev_eq = [ ...
+   -1   0   0;   % Ebat +
+    1   0   0;   % Ebat -
+    0 -rho_hv 0; % Ehv  +
+    0  rho_hv 0; % Ehv  -
+    0   0   0;   % balance +
+    0   0   0];  % balance -
+
+% 爬坡（2条）
+Cprev_ramp = [ 0 0 -1; 0 0  1];
+
+% reach（4条：ΔEbat上/下、Ehv上沿、Ehv下沿）
+Cprev_reach = [ ...
+   -1    0    0;   % ΔEbat ≤ η_c Pch_max Δt
+    1    0    0;   % -ΔEbat ≤ -Δt/η_d Pdis_max
+    0 -rho_hv  0;  % Ehv 上沿
+    0  rho_hv  0]; % Ehv 下沿
+
+gsub = Cprev_eq.'   * gamma_eq   + ...
+       Cprev_ramp.' * gamma_ramp + ...
+       Cprev_reach.'* gamma_reach;   % 3×1
+
+n = -gsub;
+c = -gsub.'*xprev + psl;   % 保证 n'*xprev - c = -Psl < 0
+end
+
+
+%% ========================= 通用几何与 WD 工具 ===========================
+function planes = hull_to_planes(V, MERGE_TOL)
+planes = {}; if size(V,1) < 4, return; end
+try K = qhull3(V); catch, return; end
+ctr = mean(V,1).'; tol_n=1e-9; tol_c = max(1,max(abs(V),[],'all'))*MERGE_TOL;
+for i=1:size(K,1)
+    tri = V(K(i,:),:); e1=tri(2,:)-tri(1,:); e2=tri(3,:)-tri(1,:);
+    n0 = cross(e1,e2); nn=norm(n0); if nn<1e-12, continue; end
+    n=(n0./nn).'; c=n.'*tri(1,:).'; if (n.'*ctr-c)<0, n=-n; c=-c; end
+    merged=false;
+    for j=1:size(planes,1)
+        nj=planes{j,1}; cj=planes{j,2};
+        if norm(n-nj)<tol_n && abs(c-cj)<tol_c, merged=true; break; end
+    end
+    if ~merged, planes(end+1,:)={n,c}; end %#ok<AGROW>
+end
+end
+
+function Vnew = cutPoly(V, n, c, MERGE_TOL)
+if isempty(V), Vnew=V; return; end
+scale=max(1,max(abs(V),[],'all')); tol=1e-9*scale;
+d=V*n - c;
+if all(d>=-tol), Vnew=V; return; end
+if all(d<= tol), Vnew=[]; return; end
+V_keep = V(d>=-tol,:);
+try
+    K = qhull3(V);
+    edges = sort([K(:,[1 2]); K(:,[1 3]); K(:,[2 3])],2);
+    edges = unique(edges,'rows');
+catch
+    edges = nchoosek(1:size(V,1),2);
+end
+inters=[];
+for k=1:size(edges,1)
+    i=edges(k,1); j=edges(k,2); di=d(i); dj=d(j);
+    if di*dj < -tol^2
+        t=di/(di-dj); P=V(i,:)+t*(V(j,:)-V(i,:)); inters=[inters; P]; %#ok<AGROW>
+    end
+end
+Vcand = uniquetol([V_keep; inters], MERGE_TOL*scale, 'ByRows', true);
+if size(Vcand,1)>=4
+    try Kh=qhull3(Vcand); Vnew=unique(Vcand(unique(Kh),:),'rows'); catch, Vnew=Vcand; end
+else
+    Vnew=Vcand;
+end
+end
+
+function M = allcomb(a,b,c)
+[A,B,C]=ndgrid(a,b,c); M=[A(:) B(:) C(:)];
+end
+
+function E = planar_boundary_edges(V, K, tol_n, tol_c)
+if nargin<3||isempty(tol_n), tol_n=1e-9; end
+if nargin<4||isempty(tol_c), tol_c=1e-8*max(1,max(abs(V),[],'all')); end
+ctr=mean(V,1).';
+F=size(K,1); n_list=zeros(F,3); c_list=zeros(F,1); valid=true(F,1);
+for i=1:F
+    tri=V(K(i,:),:); e1=tri(2,:)-tri(1,:); e2=tri(3,:)-tri(1,:);
+    n=cross(e1,e2); nn=norm(n); if nn<1e-12, valid(i)=false; continue; end
+    n=(n./nn).'; c=n.'*tri(1,:).'; if (n.'*ctr-c)<0, n=-n; c=-c; end
+    n_list(i,:)=n.'; c_list(i)=c;
+end
+K=K(valid,:); n_list=n_list(valid,:); c_list=c_list(valid);
+clusters={}; n_ref=[]; c_ref=[];
+for i=1:size(K,1)
+    n=n_list(i,:).'; c=c_list(i); assigned=false;
+    for g=1:numel(clusters)
+        if norm(n-n_ref(:,g))<tol_n && abs(c-c_ref(g))<tol_c
+            clusters{g}(end+1)=i; assigned=true; break;
+        end
+    end
+    if ~assigned, clusters{end+1}=i; n_ref(:,end+1)=n; c_ref(end+1)=c; end
+end
+E_all=[];
+for g=1:numel(clusters)
+    Kg=K(clusters{g},:);
+    edges_g=sort([Kg(:,[1 2]);Kg(:,[1 3]);Kg(:,[2 3])],2);
+    [edges_u,~,ic]=unique(edges_g,'rows','stable'); cnt=accumarray(ic,1);
+    boundary=edges_u(cnt==1,:); E_all=[E_all; boundary]; %#ok<AGROW>
+end
+if isempty(E_all), E=zeros(0,2); else, E=unique(E_all,'rows'); end
+end
+
+function K = qhull3(V)
+try K=convhulln(V,{'QJ','Qx'}); catch, try K=convhulln(V); catch, K=[]; end, end
+end
+
+function keep = plane_active_in_box(n,c,box,slack_thr)
+xbest=[ (n(1)>=0)*box(1,2)+(n(1)<0)*box(1,1);
+        (n(2)>=0)*box(2,2)+(n(2)<0)*box(2,1);
+        (n(3)>=0)*box(3,2)+(n(3)<0)*box(3,1) ];
+slack = n.'*xbest - c;
+keep  = slack < slack_thr;
+end
+
+function V2 = reconvexify_dir(V, Kmax)
+dirs=[]; B=[-1 0 1];
+for a=B, for b=B, for c=B
+    if a==0 && b==0 && c==0, continue; end
+    d=[a b c]; d=d/norm(d); dirs=[dirs; d]; %#ok<AGROW>
+end,end,end
+dirs=unique(round(dirs,6),'rows');
+try Kh=qhull3(V); verts=unique(V(unique(Kh),:),'rows'); catch, verts=unique(V,'rows'); end
+picks=zeros(0,3);
+for i=1:size(dirs,1)
+    [~,idx]=max(verts*dirs(i,:)'); picks(end+1,:)=verts(idx,:); %#ok<AGROW>
+end
+picks=unique(picks,'rows');
+try Kh=qhull3(picks); V2=unique(picks(unique(Kh),:),'rows'); catch, V2=picks; end
+if size(V2,1)>Kmax, rng(1); sel=randperm(size(V2,1),Kmax); V2=V2(sel,:); end
+end
+
+% ======================= WD：样本合成 + 半径标定 =========================
+function Xi = wd_local_synth(w_nom, WD, Pv_box, Wt_box, Ld_box, Ce_box, H_box, Lev_box)
+Ns = WD.Nsamp;
+
+s_pv  = max(1, w_nom(1))*WD.sig_rel_pv;
+s_wt  = max(1, w_nom(2))*WD.sig_rel_wt;
+s_ld  = WD.sig_abs_ld;  s_ce = WD.sig_abs_ce;  s_h = WD.sig_abs_h;  s_lev = WD.sig_abs_lev;
+S = diag([s_pv, s_wt, s_ld, s_ce, s_h, s_lev]);
+
+R = WD.R; if size(R,1)~=6, R = blkdiag(R, 1); end  % 新维默认独立
+Sigma = S * R * S.';  % 协方差（相关性注入）
+
+A = (Sigma+Sigma.')/2 + 1e-12*eye(6);
+[U,pd] = chol(A,'lower');
+if pd>0, U = chol(diag(max(diag(A),1e-9)),'lower'); end
+Z  = randn(Ns,6) * U.';
+Xi = w_nom(:).' + Z;
+
+boxes = [Pv_box; Wt_box; Ld_box; Ce_box; H_box; Lev_box];
+for k=1:6
+    Xi(:,k) = min(max(Xi(:,k), boxes(k,1)), boxes(k,2));
+end
+end
+
+function eps_vec = wd_eps_from_samples(Xi, w_nom, WD)
+D = Xi - w_nom(:).';
+switch lower(WD.scale)
+    case 'mad'
+        c = 1.4826;  med = median(D,1);
+        sc  = c * median(abs(D - med), 1);
+    case 'iqr'
+        q75 = prc_local(D,75); q25 = prc_local(D,25);
+        sc  = (q75 - q25) / 1.349;
+    otherwise  % 'std'
+        sc = std(D, 0, 1);
+end
+sc = max(sc, 1e-6);
+eps_vec = WD.rho * sc;   % 逐维半径：ρ × 尺度
+end
+
+function q = prc_local(X,pct)
+[n,d]=size(X); q=zeros(1,d); alph=pct/100;
+for j=1:d
+    x = sort(X(:,j));
+    k = max(1, min(n, ceil(alph*n)));
+    q(j) = x(k);
+end
+end
+
+function m = wd_shrink(a, sc_vec, rho, dual_norm)
+v = sc_vec(:)'.*a(:)';   % 逐维缩放后的方向系数
+switch lower(dual_norm)
+    case 'l2'
+        m = rho * norm(v,2);
+    case 'linf'
+        m = rho * norm(v,Inf);
+    otherwise
+        m = rho * norm(v,Inf);
+end
+end

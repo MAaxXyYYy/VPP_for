@@ -1,0 +1,166 @@
+%% ========================================================================
+%  Compare_Results.m
+%  功能：调用 WDRO_Core 两次，生成“固定半径”vs“自适应半径”的深度对比
+%  依赖：必须先将原程序复制并重命名为 WDRO_Core.m 并改为函数形式
+% =========================================================================
+clear; clc; close all;
+
+%% 1. 核心计算 (自动调用两次内核)
+fprintf('------------------------------------------------------\n');
+fprintf('正在计算 Case A: 原始固定半径 (Fixed Rho)...\n');
+% 传入 false，代表关闭创新点
+[V_fix, DBG_fix] = WDRO_Core(false);
+
+fprintf('正在计算 Case B: 创新自适应半径 (Adaptive Rho)...\n');
+% 传入 true，代表开启创新点
+[V_ada, DBG_ada] = WDRO_Core(true);
+
+fprintf('计算完成，正在生成对比图...\n');
+fprintf('------------------------------------------------------\n');
+
+%% 2. 数据处理：计算体积 (Volume Calculation)
+N = length(V_fix) - 1;
+vol_fix = zeros(1, N);
+vol_ada = zeros(1, N);
+
+% 使用凸包体积 (Convex Hull Volume) 作为运行域大小的度量
+for t = 1:N
+    % 计算 Fixed 模式体积
+    if ~isempty(V_fix{t}) && size(V_fix{t},1) >= 4
+        try [~, vol_fix(t)] = convhulln(V_fix{t}); catch, vol_fix(t)=0; end
+    end
+    
+    % 计算 Adaptive 模式体积
+    if ~isempty(V_ada{t}) && size(V_ada{t},1) >= 4
+        try [~, vol_ada(t)] = convhulln(V_ada{t}); catch, vol_ada(t)=0; end
+    end
+end
+
+%% 3. [图1] 运行域体积“相对变化率”对比 (Relative Change Analysis)
+% 计算相对变化百分比
+vol_diff_pct = (vol_ada - vol_fix) ./ vol_fix * 100;
+
+figure('Name','Feasible Region Relative Change','Position',[100 100 1000 450],'Color','w');
+
+% --- 左轴：变化率柱状图 ---
+yyaxis left
+hold on;
+% 技巧：将正负值分开画，以便赋予不同的颜色
+pos_mask = vol_diff_pct >= 0;
+neg_mask = vol_diff_pct < 0;
+
+% 1. 画正值柱子 (经济性提升 - 绿色系)
+b_pos = bar(0:N-1, vol_diff_pct .* pos_mask, 'FaceColor', [0.39 0.67 0.45], 'EdgeColor', 'none');
+% 2. 画负值柱子 (鲁棒性增强 - 红色系)
+b_neg = bar(0:N-1, vol_diff_pct .* neg_mask, 'FaceColor', [0.80 0.35 0.30], 'EdgeColor', 'none');
+
+yline(0, '-', 'Color', [0.4 0.4 0.4], 'LineWidth', 1); % 0轴基准线
+ylabel('Region Volume Change (%)');
+xlabel('Hour');
+% 设置Y轴范围，确保正负都能看清 (根据你的数据自动调整，这里预设一个范围)
+ylim([min(vol_diff_pct)*1.2, max(vol_diff_pct)*1.2]); 
+set(gca, 'YColor', 'k', 'FontSize', 11);
+
+% --- 右轴：波动率背景曲线 ---
+yyaxis right
+% 绘制波动指数，展示原因
+p_vol = plot(0:N-1, DBG_ada.vol_idx, '--', 'LineWidth',2.5, 'Color',[0 0.45 0.74]);
+ylabel('Volatility Index (System Uncertainty)');
+set(gca, 'YColor', [0 0.45 0.74], 'FontSize', 11);
+
+% --- 关键：添加注释，升华主题 ---
+% 在正柱子上方标“收益”，在负柱子下方标“代价”
+text(3, max(vol_diff_pct(pos_mask)), 'Economic Gain \uparrow', ...
+    'Color', [0.25 0.50 0.30], 'FontSize',10, 'FontWeight','bold', 'HorizontalAlignment','center', 'VerticalAlignment','bottom');
+
+text(12, min(vol_diff_pct(neg_mask)), 'Robustness Cost \downarrow', ...
+    'Color', [0.70 0.25 0.20], 'FontSize',10, 'FontWeight','bold', 'HorizontalAlignment','center', 'VerticalAlignment','top');
+
+% --- 图例与标题 ---
+grid on;
+legend([b_pos, b_neg, p_vol], ...
+    {'Volume Expansion (Economy)', 'Volume Shrinkage (Safety)', 'Volatility Index'}, ...
+    'Location', 'best', 'FontSize', 10);
+
+title('Trade-off Analysis: Economic Flexibility vs. Robustness Safety', 'FontSize', 12, 'FontWeight', 'bold');
+下·
+
+%% 4. [图2] 特定时刻 3D 叠加切片 (3D Superposition)
+% 选取两个最有代表性的时刻进行切片对比：
+% t_calm = 4 (凌晨04:00): 波动极小 -> 理论上创新方案应更大 (释放灵活性)
+% t_high = 12 (中午12:00): 波动极大 -> 理论上创新方案应更小 (确保鲁棒性)
+
+t_calm = 4;  
+t_high = 12; 
+
+figure('Name','3D Region Superposition','Position',[100 600 1200 500],'Color','w');
+
+% === 子图1: 低波动时刻 (扩张效果) ===
+ax1 = subplot(1,2,1); 
+draw_overlap(ax1, V_fix{t_calm+1}, V_ada{t_calm+1}, ...
+    sprintf('t = %d:00 (Night/Low Volatility)', t_calm), ...
+    'Adaptive EXPANDS (More Economic)');
+
+% === 子图2: 高波动时刻 (收缩效果) ===
+ax2 = subplot(1,2,2); 
+draw_overlap(ax2, V_fix{t_high+1}, V_ada{t_high+1}, ...
+    sprintf('t = %d:00 (Noon/High Volatility)', t_high), ...
+    'Adaptive SHRINKS (More Robust)');
+
+
+%% ================= 子函数：绘制 3D 叠加 =================
+function draw_overlap(ax, V_base, V_new, t_title, tag)
+    hold(ax, 'on');
+    grid(ax,'on'); box(ax,'on'); view(ax, 135, 25);
+    
+    % 颜色定义
+    C_BASE = [0.5 0.5 0.5];    % 灰色 (Fixed)
+    C_NEW  = [0.85 0.33 0.10]; % 橙色 (Adaptive)
+    
+    % 1. 绘制基准 (Fixed) - 用灰色虚线框表示，作为背景
+    if ~isempty(V_base) && size(V_base,1)>=4
+        try K=convhulln(V_base); catch, K=[]; end
+        if ~isempty(K)
+             % 画淡色透明面
+             patch(ax, 'Faces',K, 'Vertices',V_base, 'FaceColor',C_BASE, ...
+                'FaceAlpha',0.1, 'EdgeColor','none');
+             % 画虚线轮廓
+             edges = get_edges(V_base, K);
+             for i=1:size(edges,1)
+                 pts = V_base(edges(i,:),:);
+                 plot3(ax, pts(:,1), pts(:,2), pts(:,3), '--', ...
+                     'Color', C_BASE, 'LineWidth', 1.0);
+             end
+        end
+    end
+    
+    % 2. 绘制新方案 (Adaptive) - 用橙色实线实体表示
+    if ~isempty(V_new) && size(V_new,1)>=4
+        try K=convhulln(V_new); catch, K=[]; end
+        if ~isempty(K)
+             % 画实体面
+             patch(ax, 'Faces',K, 'Vertices',V_new, 'FaceColor',C_NEW, ...
+                'FaceAlpha',0.4, 'EdgeColor','none');
+             % 画实线轮廓
+             edges = get_edges(V_new, K);
+             for i=1:size(edges,1)
+                 pts = V_new(edges(i,:),:);
+                 plot3(ax, pts(:,1), pts(:,2), pts(:,3), '-', ...
+                     'Color', C_NEW, 'LineWidth', 1.5);
+             end
+        end
+    end
+    
+    xlabel(ax,'E_{bat} (kWh)'); ylabel(ax,'E_{hv} (kWh)'); zlabel(ax,'P_{grid} (kW)');
+    
+    % 标题设置
+    title(ax, {t_title, ['\fontsize{10}\color[rgb]{0.85,0.33,0.10}' tag]}, ...
+          'FontWeight','bold', 'Interpreter','tex');
+      
+    axis(ax, 'vis3d'); axis(ax, 'tight');
+end
+
+% 辅助：提取多面体轮廓边 (简化版)
+function E = get_edges(V, K)
+    E = [K(:,[1 2]); K(:,[1 3]); K(:,[2 3])];
+end

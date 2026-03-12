@@ -1,4 +1,4 @@
-function show_region_advantage()
+    function show_region_advantage()
 % SHOW_REGION_ADVANTAGE [IEEE 分块布局版]
 % 修改：将成本对比独立为一张子图 (Subplot C)，形成 "上1下2" 的布局。
 % 风格：IEEE Transactions 标准排版
